@@ -338,7 +338,30 @@ public:
       auto speed = readSpeed("预安全制动硬校验", &observation);
       if (!costmap_->getRobotPose(pose, observation)) {return false;}
       checkStamp(pose.header.stamp, tf_timeout_, "机器人坐标变换", true);
-      if (!controller_.tryPreemptiveBraking(pose, speed)) {
+      bool zero_published = false;
+      uint64_t zero_generation = 0;
+      {
+        std::lock_guard<std::mutex> lock(command_mutex_);
+        zero_published = zero_command_published_.load(std::memory_order_seq_cst);
+        zero_generation = zero_publish_generation_;
+      }
+      if (zero_published) {
+        controller_.notifyZeroCommandPublished();
+      }
+      const bool trial_ok = controller_.tryPreemptiveBraking(pose, speed);
+      bool concurrent_zero = false;
+      {
+        std::lock_guard<std::mutex> lock(command_mutex_);
+        concurrent_zero = zero_publish_generation_ != zero_generation;
+      }
+      if (concurrent_zero) {
+        controller_.setPreemptiveBraking(false);
+        controller_.notifyZeroCommandPublished();
+        RCLCPP_WARN_THROTTLE(logger_, *clock_, 500,
+          "近距动态冲突：预安全制动试算期间并发发布零速，丢弃本次试算");
+        return false;
+      }
+      if (!trial_ok) {
         RCLCPP_WARN_THROTTLE(logger_, *clock_, 500,
           "近距动态冲突：预安全制动硬校验未通过，返回原停车流程");
         return false;
