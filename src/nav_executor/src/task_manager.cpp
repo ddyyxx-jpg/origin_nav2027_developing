@@ -49,6 +49,7 @@ bool TaskManager::setGoal(const geometry_msgs::msg::PoseStamped & goal)
   recovery_attempts_ = 0;
   planning_failures_ = 0;
   transient_planning_failures_ = 0;
+  dynamic_planning_failures_ = 0;
   last_planning_failure_ = PlanningFailure::NONE;
   recovery_route_ = nav_msgs::msg::Path{};
   recovery_retry_at_ = Clock::time_point{};
@@ -94,6 +95,7 @@ bool TaskManager::resetForReplan(bool reset_attempts)
     recovery_attempts_ = 0;
     planning_failures_ = 0;
     transient_planning_failures_ = 0;
+    dynamic_planning_failures_ = 0;
     recovery_route_ = nav_msgs::msg::Path{};
     recovery_retry_at_ = Clock::time_point{};
     // 同一目标重试只重置预算，未完成的退回仍应优先执行。
@@ -123,6 +125,7 @@ void TaskManager::cancel()
   recovery_attempts_ = 0;
   planning_failures_ = 0;
   transient_planning_failures_ = 0;
+  dynamic_planning_failures_ = 0;
   last_planning_failure_ = PlanningFailure::NONE;
   recovery_route_ = nav_msgs::msg::Path{};
   recovery_retry_at_ = Clock::time_point{};
@@ -362,6 +365,13 @@ bool TaskManager::accept(PlanningResult result, Clock::time_point now)
     } else if (failure == PlanningFailure::CANCELLED) {
       retry_at_ = now;
       state_ = TaskState::WAITING_FOR_MAP;
+    } else if (failure == PlanningFailure::DYNAMIC_BLOCKED_TRANSIENT) {
+      // 动态时空冲突是短暂状态：短退避重试，不消耗静态规划失败预算，也不触发终态失败。
+      ++dynamic_planning_failures_;
+      const auto short_backoff = std::chrono::duration_cast<Clock::duration>(
+        std::chrono::milliseconds(dynamic_planning_failures_ <= max_transient_failures_ ? 150 : 400));
+      retry_at_ = now + short_backoff;
+      state_ = TaskState::FAILED;
     } else if (failure == PlanningFailure::MAP_CHANGED_TRANSIENT ||
                failure == PlanningFailure::MAP_UNAVAILABLE)
     {
@@ -408,6 +418,7 @@ bool TaskManager::accept(PlanningResult result, Clock::time_point now)
     last_planning_failure_ = PlanningFailure::NONE;
     planning_failures_ = 0;
     transient_planning_failures_ = 0;
+    dynamic_planning_failures_ = 0;
     recovery_resume_at_ = recovery_progress_at_ = now;
     recovery_resume_progress_ = recovery_last_progress_ = 0;
     state_ = TaskState::PATH_READY;
@@ -528,6 +539,7 @@ bool TaskManager::startConnectorRetreat(Clock::time_point now)
   recovery_attempts_ = 0;
   planning_failures_ = 0;
   transient_planning_failures_ = 0;
+  dynamic_planning_failures_ = 0;
   recovery_route_ = nav_msgs::msg::Path{};
   recovery_route_.header.frame_id = candidate->wait_pose.header.frame_id;
   recovery_route_.poses.push_back(candidate->wait_pose);
@@ -587,6 +599,7 @@ bool TaskManager::confirmRecoveryProgress(Clock::time_point now,
   recovery_attempts_ = 0;
   planning_failures_ = 0;
   transient_planning_failures_ = 0;
+  dynamic_planning_failures_ = 0;
   last_planning_failure_ = PlanningFailure::NONE;
   recovery_route_ = nav_msgs::msg::Path{};
   return true;
@@ -607,6 +620,7 @@ bool TaskManager::executionSucceeded(PlanIdentity identity)
     recovery_attempts_ = 0;
     planning_failures_ = 0;
     transient_planning_failures_ = 0;
+    dynamic_planning_failures_ = 0;
     recovery_route_ = nav_msgs::msg::Path{};
     recovery_retry_at_ = Clock::time_point{};
     replan(false);
@@ -619,6 +633,7 @@ bool TaskManager::executionSucceeded(PlanIdentity identity)
   recovery_attempts_ = 0;
   planning_failures_ = 0;
   transient_planning_failures_ = 0;
+  dynamic_planning_failures_ = 0;
   last_planning_failure_ = PlanningFailure::NONE;
   recovery_route_ = nav_msgs::msg::Path{};
   segment_index_ = plan_.segments.size();
@@ -1081,6 +1096,7 @@ bool TaskManager::acceptRolling(PlanningResult result, Clock::time_point now)
   last_planning_failure_ = PlanningFailure::NONE;
   planning_failures_ = 0;
   transient_planning_failures_ = 0;
+  dynamic_planning_failures_ = 0;
   recovery_resume_at_ = recovery_progress_at_ = now;
   recovery_resume_progress_ = recovery_last_progress_ = 0.0;
   state_ = TaskState::PATH_READY;
@@ -1120,6 +1136,8 @@ const char * TaskManager::planningFailureName(PlanningFailure failure)
     return "MAP_UNAVAILABLE";
   case PlanningFailure::MAP_CHANGED_TRANSIENT:
     return "MAP_CHANGED_TRANSIENT";
+  case PlanningFailure::DYNAMIC_BLOCKED_TRANSIENT:
+    return "DYNAMIC_BLOCKED_TRANSIENT";
   case PlanningFailure::TF_UNAVAILABLE:
     return "TF_UNAVAILABLE";
   case PlanningFailure::START_BLOCKED:

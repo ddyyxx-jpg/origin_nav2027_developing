@@ -102,6 +102,26 @@ TEST(DynamicSafetyTest, BrakingSeedKeepsMovingUnderHardClearance)
   EXPECT_FALSE(solver.solve({}, ref, u, &states, invalid, nullptr, {}, {}, motion));
 }
 
+TEST(DynamicSafetyTest, TrialSolveDoesNotCommitControlHistory)
+{
+  MPCConfig config;
+  config.use_acc_constraints = true;
+  MpcSolver solver(config);
+  std::vector<ReferencePoint> ref(config.horizon);
+  for (auto & r : ref) {
+    r.pos.x() = 1.0;
+    r.vel.x() = 1.0;
+  }
+  Control u;
+  ASSERT_TRUE(solver.solve({}, ref, u));
+  EXPECT_TRUE(solver.getLastControl().isZero());
+  Control published;
+  published.vx = 0.5;
+  solver.setPreviousControl(published);
+  ASSERT_TRUE(solver.solve({}, ref, u));
+  EXPECT_TRUE(solver.getLastControl().isApprox(Eigen::Vector3d(0.5, 0.0, 0.0)));
+}
+
 TEST(DynamicSafetyTest, DeepPenetrationAlwaysGeneratesDynamicSafetyPlane)
 {
   // P0-3 回归测试 1：即使预测点深入未来动态障碍占区超过 trust_region，

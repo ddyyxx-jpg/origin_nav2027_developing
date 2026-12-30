@@ -39,7 +39,8 @@ enum class ExecutionFailure
   CONTROLLER_INFEASIBLE,
   CONNECTOR_TRAVERSAL_INTERRUPTED,
   MAP_CHANGED,
-  MPC_PREDICTION_COLLISION
+  MPC_PREDICTION_COLLISION,
+  PREEMPTIVE_BRAKE_FAILED
 };
 
 struct StagedRollingCandidate
@@ -52,6 +53,7 @@ struct StagedRollingCandidate
   ReplanAnchor anchor;
   double near_validation_horizon_m{4.0};
   double path_clearance_m{0.25};
+  double raw_check_speed_mps{1.2};
   std::function<void(PlanIdentity, bool, const std::string &)> on_resolved;
 };
 
@@ -95,13 +97,17 @@ public:
     PlanIdentity expected_identity,
     double plan_budget_s,
     double max_pos_error_m,
-    double max_vel_error_mps) const;
+    double max_vel_error_mps,
+    std::string * failure_reason = nullptr) const;
 
   bool stageRollingCandidate(StagedRollingCandidate candidate);
   void clearStagedCandidate(const std::string & reason = "");
 
   std::shared_ptr<const minco_controller::TimedTrajectory> activeTimedTrajectory() const;
   bool recoveryBraking() const;
+  bool controllerYielding() const;
+  bool tryPreemptiveBraking(PlanIdentity expected_identity);
+  bool preemptiveBraking() const;
   double measuredSpeed() const;
   double normalBrakingDeceleration() const;
   double controlDelay() const;

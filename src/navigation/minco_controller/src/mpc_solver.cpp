@@ -473,8 +473,6 @@ bool MpcSolver::solve(const State & curr,
   }
 
   out_u = accepted;
-  last_u_global_ = Eigen::Vector3d(out_u.vx, out_u.vy, out_u.omega);
-  has_last_u_ = true;
   if (out_pred) {*out_pred = std::move(prediction);}
   return true;
 }
