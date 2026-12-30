@@ -230,6 +230,8 @@ public:
       declare_parameter("path_smoother.dynamic_check_horizon_s", 1.5);
     smoother_config.velocity_field = velocity_field_options_;
     smoother_ = std::make_unique<minimum_jerk_smoother::Smoother>(smoother_config);
+    raw_path_check_speed_ = std::min(
+      smoother_config.max_speed, std::max(1.0, smoother_config.connector_speed));
     goal_id_pub_ = create_publisher<std_msgs::msg::UInt64>("nav_executor/goal_id", qos);
     state_pub_ = create_publisher<std_msgs::msg::String>("nav_executor/state", qos);
     segment_pub_ = create_publisher<std_msgs::msg::String>("nav_executor/segment", qos);
@@ -759,6 +761,7 @@ public:
             staged.anchor = *result->anchor;
             staged.near_validation_horizon_m = computeNearValidationHorizon();
             staged.path_clearance_m = path_clearance_;
+            staged.raw_check_speed_mps = raw_path_check_speed_;
             staged.on_resolved =
               [this, original_path = std::move(original_path), avoid_side, region_id, compute_ms](
                 PlanIdentity id, bool accepted, const std::string & reject_reason) {
@@ -772,10 +775,11 @@ public:
                     smoothed_path_pub_->publish(tasks_.plan().full_path);
                     publishTask();
                     RCLCPP_INFO(get_logger(),
-                      "热切轨提交统计：accepted=%lu, compute=%.1fms (rej: stale=%lu prod=%lu parent=%lu anchor=%lu coll=%lu timeout=%lu)",
+                      "热切轨提交统计：accepted=%lu, compute=%.1fms (rej: stale=%lu prod=%lu parent=%lu anchor=%lu coll=%lu timeout=%lu zero=%lu)",
                       rolling_stats_.accepted, compute_ms,
                       rolling_stats_.map_stale, rolling_stats_.producer, rolling_stats_.parent,
-                      rolling_stats_.anchor_err, rolling_stats_.collision, rolling_stats_.timeout);
+                      rolling_stats_.anchor_err, rolling_stats_.collision, rolling_stats_.timeout,
+                      rolling_stats_.zero_published);
                   }
                 } else {
                   tasks_.rejectStagedRolling(id);
@@ -824,7 +828,8 @@ public:
         // 起点净空不足也可能没有实际轮廓接触；用明确错误类型和位置确认，不匹配日志字符串。
         const bool skip_recovery_probe =
           result->failure == PlanningFailure::CANCELLED ||
-          result->failure == PlanningFailure::MAP_UNAVAILABLE;
+          result->failure == PlanningFailure::MAP_UNAVAILABLE ||
+          result->failure == PlanningFailure::DYNAMIC_BLOCKED_TRANSIENT;
         if (current_result && !skip_recovery_probe &&
           (!result->error.empty() || result->plan.full_path.poses.empty()) &&
           get_parameter("recovery.enabled").as_bool())
@@ -940,6 +945,18 @@ public:
       },
       
       [this](PlanIdentity identity, const std::string & error, ExecutionFailure kind) {
+        if (kind == ExecutionFailure::PREEMPTIVE_BRAKE_FAILED) {
+          RCLCPP_WARN(get_logger(),
+            "预安全制动硬校验失败或看门狗到期，撤销路径停车重规划：%s", error.c_str());
+          ReplanEvent event;
+          event.identity = identity;
+          event.reason = ReplanReason::DYNAMIC_AVOIDANCE;
+          event.risk = ReplanRisk::IMMINENT_COLLISION;
+          event.ttc_s = -1.0;
+          handleReplanEvent(event, TaskManager::Clock::now(), false);
+          return;
+        }
+
         // 有限时域无解与当前车体被困是两种不同的失败。停车后从实测位姿重新规划，
         // 由规划起点检查处理真实接触，避免在空旷区域直接执行脱困位移。
         if (kind == ExecutionFailure::MPC_PREDICTION_COLLISION ||
@@ -1054,6 +1071,7 @@ private:
     uint64_t anchor_err{0};
     uint64_t collision{0};
     uint64_t timeout{0};
+    uint64_t zero_published{0};
   };
 
   void recordRollingRejection(const std::string & tag)
@@ -1064,6 +1082,7 @@ private:
     else if (tag == "anchor_err") {++rolling_stats_.anchor_err;}
     else if (tag == "collision") {++rolling_stats_.collision;}
     else if (tag == "timeout") {++rolling_stats_.timeout;}
+    else if (tag == "zero_published") {++rolling_stats_.zero_published;}
   }
 
   static int detectAvoidanceSide(
@@ -1181,13 +1200,20 @@ private:
             const double req = path_clearance_ + tr.predictRadius(t);
             if ((p - tr.predictPosition(t)).squaredNorm() <= req * req) {
               return {
-                PlanningFailure::MAP_CHANGED_TRANSIENT,
+                PlanningFailure::DYNAMIC_BLOCKED_TRANSIENT,
                 "最新快照动态预测与 TimedTrajectory 存在时空碰撞",
                 "collision"};
             }
           }
         }
       }
+    } else if (findPathSpacetimeConflict(
+        path, *grid, path_clearance_, raw_path_check_speed_, 1.5).has_value())
+    {
+      return {
+        PlanningFailure::DYNAMIC_BLOCKED_TRANSIENT,
+        "最新快照动态预测与回退路径存在时空碰撞",
+        "collision"};
     }
     return {};
   }
@@ -1330,7 +1356,8 @@ private:
     return true;
   }
 
-  void handleReplanEvent(const ReplanEvent & event, TaskManager::Clock::time_point now)
+  void handleReplanEvent(const ReplanEvent & event, TaskManager::Clock::time_point now,
+    bool allow_preemptive = true)
   {
     // 仅真正停滞时直接进 Recovery；前方 PATH_BLOCKED / DYNAMIC_AVOIDANCE 优先规划绕行，
     // 若起点确实被堵死则由重规划结果的 START_BLOCKED / 轮廓接触自动兜底进 Recovery。
@@ -1346,10 +1373,32 @@ private:
     const auto decision = decideReplanRoute(
       event, v_cur, decel, delay, anchor_budget_s_, rolling_replan_min_distance_);
     const double safe_rolling_dist = decision.safe_rolling_distance;
+    bool anchor_ok = false;
+    const auto diag_dynamic = [&]() {
+        if (event.reason != ReplanReason::DYNAMIC_AVOIDANCE) {return;}
+        const bool yielding = executor_ && executor_->controllerYielding();
+        const bool preempt = executor_ && executor_->preemptiveBraking();
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 200,
+          "[DiagDynamic] 风险=%d，余量=%.2f米，TTC=%.2f秒，前方=%.2f米，安全阈=%.2f米，速度=%.2f米/秒，try_rolling=%d，anchor_ok=%d，allow_stop=%d，yielding=%d，preempt=%d",
+          static_cast<int>(event.risk), event.clearance_m, event.ttc_s, event.path_distance,
+          safe_rolling_dist, v_cur, decision.try_rolling ? 1 : 0, anchor_ok ? 1 : 0,
+          decision.allow_stop_if_replan_unavailable ? 1 : 0, yielding ? 1 : 0,
+          preempt ? 1 : 0);
+      };
 
     if (decision.try_rolling && executor_) {
+      std::string anchor_failure;
       auto anchor = executor_->computeReplanAnchor(
-        event.identity, anchor_budget_s_, max_anchor_pos_error_m_, max_anchor_vel_error_mps_);
+        event.identity, anchor_budget_s_, max_anchor_pos_error_m_, max_anchor_vel_error_mps_,
+        &anchor_failure);
+      anchor_ok = anchor.has_value();
+      if (!anchor_ok) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 200,
+          "[DiagRolling] 锚点不可用：原因=%s，事件=%s，风险=%d，余量=%.2f米，TTC=%.2f秒，前方=%.2f米(安全阈%.2f)，速度=%.2f米/秒",
+          anchor_failure.c_str(), TaskManager::reasonName(event.reason),
+          static_cast<int>(event.risk), event.clearance_m, event.ttc_s, event.path_distance,
+          safe_rolling_dist, v_cur);
+      }
       if (anchor) {
         if (auto request = tasks_.beginRollingReplan(event, now, anchor, regional_options_)) {
           RCLCPP_INFO(get_logger(),
@@ -1365,6 +1414,7 @@ private:
             static_cast<unsigned long>(request->identity.plan_generation));
           worker_->submit(std::move(*request));
         }
+        diag_dynamic();
         return;
       }
     }
@@ -1372,21 +1422,51 @@ private:
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
         "时空软裕度预警（余量=%.2f米，TTC=%.2f秒，前方=%.2f米，锚点可达=%.2f米）未触发热切轨，维持当前轨迹由 MPC 动态避让",
         event.clearance_m, event.ttc_s, event.path_distance, decision.anchor_reach_distance);
+      diag_dynamic();
+      return;
+    }
+
+    // 控制器已输出经完整硬安全复检的制动降级指令时，动态冲突不撤销路径；
+    // 待障碍解除后控制器会自动恢复正常轨迹并退出 yielding。
+    const bool yieldable_event = event.reason == ReplanReason::DYNAMIC_AVOIDANCE ||
+      event.reason == ReplanReason::MPC_PREDICTED_COLLISION;
+    if (yieldable_event && executor_ && executor_->controllerYielding() &&
+        !executor_->preemptiveBraking())
+    {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+        "控制器安全制动降级中（原因=%s，前方=%.2f米），暂不撤销路径停车",
+        TaskManager::reasonName(event.reason), event.path_distance);
+      diag_dynamic();
+      return;
+    }
+
+    if (allow_preemptive && event.reason == ReplanReason::DYNAMIC_AVOIDANCE &&
+        event.risk != ReplanRisk::SOFT_MARGIN && executor_ &&
+        executor_->tryPreemptiveBraking(event.identity))
+    {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 500,
+        "近距动态冲突已启用预安全制动（前方=%.2f米，安全阈=%.2f米，速度=%.2f米/秒），保留当前路径",
+        event.path_distance, safe_rolling_dist, v_cur);
+      diag_dynamic();
       return;
     }
 
     if (!tasks_.routeInvalid(event, now)) {
+      diag_dynamic();
       return;
     }
     RCLCPP_WARN(get_logger(),
-      "撤销路径并停车：原因=%s，风险=%d，余量=%.2f米，TTC=%.2f秒，前方距离=%.2f米，安全阈=%.2f米，速度=%.2f米/秒",
+      "撤销路径并停车：原因=%s，风险=%d，余量=%.2f米，TTC=%.2f秒，前方距离=%.2f米，安全阈=%.2f米，速度=%.2f米/秒，yielding=%d，preempt=%d",
       TaskManager::reasonName(event.reason),
       static_cast<int>(event.risk),
       event.clearance_m,
       event.ttc_s,
       event.path_distance,
       safe_rolling_dist,
-      v_cur);
+      v_cur,
+      (executor_ && executor_->controllerYielding()) ? 1 : 0,
+      (executor_ && executor_->preemptiveBraking()) ? 1 : 0);
+    diag_dynamic();
     executor_->stop(TaskManager::reasonName(event.reason));
     worker_->invalidate(tasks_.generation());
     publishTask();
@@ -1602,6 +1682,7 @@ private:
   std::string global_frame_;
   double planning_timeout_;
   double path_clearance_{0.0};
+  double raw_path_check_speed_{1.2};
   double connector_entry_clearance_{0.0};
   double minimum_setback_{0.0}, preferred_setback_{0.0};
   std::atomic<bool> ready_{false};

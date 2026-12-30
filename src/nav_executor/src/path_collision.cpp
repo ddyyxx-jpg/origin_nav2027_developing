@@ -131,6 +131,76 @@ bool nextConnectorBlocked(
   return !pathIsClear(endpoint, grid, radius);
 }
 
+std::optional<double> findPathSpacetimeConflict(
+  const nav_msgs::msg::Path & path, const map_server::MapView & grid, double radius,
+  double speed_mps, double horizon_s)
+{
+  const auto dyn = grid.dynamicObstacles();
+  if (path.poses.size() < 2 || !dyn || dyn->tracks.empty() ||
+      !std::isfinite(radius) || radius <= 0.0 ||
+      !std::isfinite(speed_mps) || speed_mps <= 0.1 ||
+      !std::isfinite(horizon_s) || horizon_s <= 0.0)
+  {
+    return std::nullopt;
+  }
+  bool has_moving = false;
+  for (const auto & tr : dyn->tracks) {
+    if (tr.state == map_server::TrackState::MOVING) {has_moving = true; break;}
+  }
+  if (!has_moving) {
+    return std::nullopt;
+  }
+  double arc = 0.0;
+  auto previous = path.poses.front().pose.position;
+  for (size_t i = 1; i < path.poses.size(); ++i) {
+    const auto & cur = path.poses[i].pose.position;
+    const double length = std::hypot(cur.x - previous.x, cur.y - previous.y);
+    if (length <= 1e-6) {
+      previous = cur;
+      continue;
+    }
+    const int steps = std::max(1, static_cast<int>(std::ceil(length / 0.10)));
+    const double horizon_arc = speed_mps * horizon_s;
+    for (int k = 0; k < steps; ++k) {
+      const double f0 = static_cast<double>(k) / static_cast<double>(steps);
+      const double f1 = static_cast<double>(k + 1) / static_cast<double>(steps);
+      const double arc_a = arc + f0 * length;
+      if (arc_a > horizon_arc) {
+        return std::nullopt;
+      }
+      const double arc_b = std::min(arc + f1 * length, horizon_arc);
+      const double f1_clamped = (arc_b - arc) / length;
+      const Eigen::Vector2d pa(previous.x + f0 * (cur.x - previous.x),
+        previous.y + f0 * (cur.y - previous.y));
+      const Eigen::Vector2d pb(previous.x + f1_clamped * (cur.x - previous.x),
+        previous.y + f1_clamped * (cur.y - previous.y));
+      const double t_a = arc_a / speed_mps;
+      const double t_b = arc_b / speed_mps;
+      const Eigen::Vector2d dp = pb - pa;
+      for (const auto & tr : dyn->tracks) {
+        if (tr.state != map_server::TrackState::MOVING) {continue;}
+        const Eigen::Vector2d oa = tr.predictPosition(t_a);
+        const Eigen::Vector2d ob = tr.predictPosition(t_b);
+        const Eigen::Vector2d r0 = pa - oa;
+        const Eigen::Vector2d v_rel = dp - (ob - oa);
+        const double v_sq = v_rel.squaredNorm();
+        const double s = v_sq > 1e-18 ? std::clamp(-r0.dot(v_rel) / v_sq, 0.0, 1.0) : 0.0;
+        const double min_dist = (r0 + s * v_rel).norm();
+        const double req = radius + std::max(tr.predictRadius(t_a), tr.predictRadius(t_b));
+        if (min_dist <= req) {
+          return arc_a + s * (arc_b - arc_a);
+        }
+      }
+      if (arc_b >= horizon_arc) {
+        return std::nullopt;
+      }
+    }
+    arc += length;
+    previous = cur;
+  }
+  return std::nullopt;
+}
+
 bool pathIsClear(
   const nav_msgs::msg::Path & path, const map_server::MapView & grid, double radius)
 {

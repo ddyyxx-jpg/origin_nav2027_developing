@@ -782,7 +782,8 @@ public:
       const double s = (v_sq > 1e-18) ? std::clamp(-r0.dot(v_rel) / v_sq, 0.0, 1.0) : 0.0;
       const double min_dist = (r0 + s * v_rel).norm();
       const double t_star = t_a + s * (t_b - t_a);
-      const double required = hard_robot_r + track.predictRadius(t_star);
+      const double required =
+        hard_robot_r + std::max(track.predictRadius(t_a), track.predictRadius(t_b));
       if (min_dist <= required) {
         throw FootprintObstacleViolation(
           stage + "：与动态目标 ID=" + std::to_string(track.id) +

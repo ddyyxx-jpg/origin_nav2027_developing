@@ -638,6 +638,8 @@ Result Smoother::smooth(const Plan & original, const map_server::MapView & map,
     }
 
     for (int attempt = 0; attempt < config_.topology_iterations && !interrupted(); ++attempt) {
+      const auto attempt_started = Clock::now();
+      bool dynamic_blocked = false;
       std::vector<double> current_times = base_times;
       tdt::MinimumSnap::SolveOutput output;
       bool solved_within_kinematics = false;
@@ -678,30 +680,45 @@ Result Smoother::smooth(const Plan & original, const map_server::MapView & map,
           const double max_scale = evaluateKinematicScale(
             output.segmentDurations, output.polyCoeffs, connector_ranges,
             config_.max_speed, config_.max_acceleration, config_.connector_speed, per_seg_scale);
-          if (max_scale <= 1.02) {
-            solved_within_kinematics = true;
+          if (max_scale > 1.02) {
+            if (scale_round < config_.time_scaling_iterations) {
+              if (per_seg_scale.size() == current_times.size()) {
+                for (size_t k = 0; k < current_times.size(); ++k) {
+                  current_times[k] *= per_seg_scale[k];
+                }
+              } else {
+                const double uniform = std::min(max_scale, 1.5);
+                for (auto & t : current_times) {
+                  t *= uniform;
+                }
+              }
+              continue;
+            }
+            // 缩放次数耗尽后仍超速/超加速度：若仅轻度超限（<=1.25x）且边界有效仍可放行，否则拒绝。
+            if (max_scale > 1.25) {
+              fallback.failure = Failure::KINEMATIC_LIMIT_EXCEEDED;
+              fallback.reason = "Smoothed trajectory exceeds kinematic limits after time scaling";
+              break;
+            }
+          }
+          // 动态时空冲突同样复用时间缩放循环：放慢轨迹后按原边界条件重解并重新完整复检。
+          if (has_moving_tracks &&
+              !checkSpacetimeTracksClear(output.segmentDurations, output.polyCoeffs,
+                dyn_obs->tracks, body_radius, config_.dynamic_check_horizon_s))
+          {
+            if (scale_round < config_.time_scaling_iterations) {
+              constexpr double kDynamicTimeScale = 1.25;
+              for (auto & t : current_times) {
+                t *= kDynamicTimeScale;
+              }
+              continue;
+            }
+            fallback.failure = Failure::DYNAMIC_COLLISION;
+            fallback.reason = "TimedTrajectory intersects predicted moving obstacle trajectory after time scaling";
+            dynamic_blocked = true;
             break;
           }
-          if (scale_round < config_.time_scaling_iterations) {
-            if (per_seg_scale.size() == current_times.size()) {
-              for (size_t k = 0; k < current_times.size(); ++k) {
-                current_times[k] *= per_seg_scale[k];
-              }
-            } else {
-              const double uniform = std::min(max_scale, 1.5);
-              for (auto & t : current_times) {
-                t *= uniform;
-              }
-            }
-            continue;
-          }
-          // 缩放次数耗尽后仍超速/超加速度：若仅轻度超限（<=1.25x）且边界有效仍可放行，否则拒绝。
-          if (max_scale <= 1.25) {
-            solved_within_kinematics = true;
-          } else {
-            fallback.failure = Failure::KINEMATIC_LIMIT_EXCEEDED;
-            fallback.reason = "Smoothed trajectory exceeds kinematic limits after time scaling";
-          }
+          solved_within_kinematics = true;
           break;
         } else {
           solved_within_kinematics = true;
@@ -709,6 +726,13 @@ Result Smoother::smooth(const Plan & original, const map_server::MapView & map,
         }
       }
 
+      if (dynamic_blocked) {
+        const auto attempt_elapsed = Clock::now() - attempt_started;
+        if (interrupted() || Clock::now() + 2 * attempt_elapsed >= deadline) {
+          break;
+        }
+        continue;
+      }
       if (!output.success || output.path.size() < 2 || interrupted()) {
         const auto solver_failure = output.failure != tdt::MinimumSnap::Failure::None
           ? output.failure
@@ -782,14 +806,6 @@ Result Smoother::smooth(const Plan & original, const map_server::MapView & map,
               continue;
             }
           }
-        }
-        if (!output.polyCoeffs.empty() &&
-            !checkSpacetimeTracksClear(output.segmentDurations, output.polyCoeffs,
-              dyn_obs->tracks, body_radius, config_.dynamic_check_horizon_s))
-        {
-          fallback.failure = Failure::DYNAMIC_COLLISION;
-          fallback.reason = "TimedTrajectory intersects predicted moving obstacle trajectory";
-          continue;
         }
       }
 

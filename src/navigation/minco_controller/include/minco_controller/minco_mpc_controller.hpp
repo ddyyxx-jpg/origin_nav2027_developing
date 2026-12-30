@@ -59,6 +59,14 @@ public:
     bool seamless = false
   );
   bool hasTimedTrajectory() const {return timed_trajectory_ != nullptr && timed_trajectory_->valid();}
+  // 正常轨迹不可行时已切换到经完整硬安全复检的制动降级指令。
+  bool isYielding() const {return yielding_;}
+  // 近距动态冲突预安全制动：只输出经同一套完整硬安全校验的制动参考。
+  bool tryPreemptiveBraking(
+    const geometry_msgs::msg::PoseStamped & pose,
+    const geometry_msgs::msg::Twist & measured_speed);
+  void setPreemptiveBraking(bool enabled);
+  bool isPreemptiveBraking() const {return preemptive_braking_;}
   std::shared_ptr<const TimedTrajectory> activeTimedTrajectory() const {return timed_trajectory_;}
   // 从最近一次通过安全复检的 MPC 预测采样切轨状态，避免名义轨迹时钟超前。
   bool sampleCurrentReference(
@@ -83,6 +91,8 @@ public:
   void setRecoveryContacts(const RecoveryContacts & contacts);
   void reset();
   void notifyZeroCommandPublished();
+  // 实际发布速度指令后提交控制历史，试算候选不得污染上一帧控制量。
+  void notifyCommandPublished();
 
   geometry_msgs::msg::TwistStamped computeVelocityCommands(
     const geometry_msgs::msg::PoseStamped & pose,
@@ -99,6 +109,8 @@ private:
     double start_time = 0.0,
     double step_dt = 0.0
   ) const;
+  std::vector<ReferencePoint> makeBrakingReference(
+    const State & observed, const State & current) const;
 
   rclcpp::Node::WeakPtr node_;
   std::shared_ptr<map_server::MapClient> costmap_;
@@ -118,6 +130,13 @@ private:
   double progress_time_{0.0}, collision_margin_{0.02};
   bool small_gyro_mode_{true};
   bool recovery_mode_{false};
+  bool yielding_{false};
+  bool preemptive_braking_{false};
+  Control pending_control_;
+  bool has_pending_control_{false};
+  std::vector<State> pending_prediction_;
+  int64_t pending_sample_ros_ns_{0};
+  bool pending_prediction_valid_{false};
   RecoveryContacts recovery_contacts_;
   double recovery_acceleration_{0.0};
   double connector_speed_{0.8};

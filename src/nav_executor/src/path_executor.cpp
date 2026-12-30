@@ -1,6 +1,7 @@
 #include "nav_executor/path_executor.hpp"
 #include "nav_executor/odometry_observation.hpp"
 #include "nav_executor/path_collision.hpp"
+#include "nav_executor/preemptive_brake_guard.hpp"
 #include "nav_executor/recovery.hpp"
 #include "rclcpp/create_timer.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
@@ -192,7 +193,7 @@ public:
         const bool clock_paused = clock_->ros_time_is_active() && (ros_age < control_timeout_ || ros_age < 0);
         
         drive_active_ = false;
-        zero_command_published_ = true;
+        markZeroCommandLocked();
         cmd_pub_->publish(geometry_msgs::msg::Twist{});
         clearMpcPrediction();
 
@@ -227,11 +228,17 @@ public:
     mpc_prediction_frame_.reset();
   }
 
+  void markZeroCommandLocked()
+  {
+    zero_command_published_.store(true, std::memory_order_seq_cst);
+    ++zero_publish_generation_;
+  }
+
   void publishZero()
   {
     std::lock_guard<std::mutex> lock(command_mutex_);
     drive_active_ = false;
-    zero_command_published_ = true;
+    markZeroCommandLocked();
     cmd_pub_->publish(geometry_msgs::msg::Twist{});
 
     clearMpcPrediction();
@@ -242,7 +249,7 @@ public:
     std::lock_guard<std::mutex> lock(command_mutex_);
     emergency_stop_ = true;
     drive_active_ = false;
-    zero_command_published_ = true;
+    markZeroCommandLocked();
     cmd_pub_->publish(geometry_msgs::msg::Twist{});
 
     clearMpcPrediction();
@@ -266,9 +273,16 @@ public:
     drive_active_ = !emergency_stop_ &&
       (std::hypot(command.linear.x, command.linear.y) > 0 || std::abs(command.angular.z) > 0);
 
-    zero_command_published_ = !drive_active_;
-
+    if (!drive_active_) {
+      markZeroCommandLocked();
+    }
     cmd_pub_->publish(emergency_stop_ ? geometry_msgs::msg::Twist{} : command);
+    if (!emergency_stop_) {
+      controller_.notifyCommandPublished();
+    }
+    if (drive_active_) {
+      zero_command_published_.store(false, std::memory_order_seq_cst);
+    }
 
     // 发布本周期 MPC 预测轨迹
     if (mpc_prediction_pub_ && !emergency_stop_ && prediction_path && !prediction_path->poses.empty())
@@ -292,9 +306,83 @@ public:
     }
   }
 
+  void clearPreemptiveBraking()
+  {
+    if (preempt_guard_.active() || controller_.isPreemptiveBraking()) {
+      controller_.setPreemptiveBraking(false);
+    }
+    preempt_guard_.clear();
+  }
+
+  bool tryPreemptiveBraking(PlanIdentity expected_identity)
+  {
+    if (state_ != ExecutionState::RUNNING || recovery_phase_ != RecoveryPhase::NONE ||
+        emergency_stop_ || identity_ != expected_identity || !path_)
+    {
+      return false;
+    }
+    const auto now = TaskManager::Clock::now();
+    if (preempt_guard_.active()) {
+      if (!preempt_guard_.refresh(now)) {
+        clearPreemptiveBraking();
+        RCLCPP_WARN(logger_, "预安全制动达到最大持有时间，恢复原停车流程");
+        return false;
+      }
+      controller_.setPreemptiveBraking(true);
+      return true;
+    }
+    try {
+      geometry_msgs::msg::PoseStamped pose;
+      builtin_interfaces::msg::Time observation;
+      if (!costmap_->getRobotPose(pose)) {return false;}
+      auto speed = readSpeed("预安全制动硬校验", &observation);
+      if (!costmap_->getRobotPose(pose, observation)) {return false;}
+      checkStamp(pose.header.stamp, tf_timeout_, "机器人坐标变换", true);
+      bool zero_published = false;
+      uint64_t zero_generation = 0;
+      {
+        std::lock_guard<std::mutex> lock(command_mutex_);
+        zero_published = zero_command_published_.load(std::memory_order_seq_cst);
+        zero_generation = zero_publish_generation_;
+      }
+      if (zero_published) {
+        controller_.notifyZeroCommandPublished();
+      }
+      const bool trial_ok = controller_.tryPreemptiveBraking(pose, speed);
+      bool concurrent_zero = false;
+      {
+        std::lock_guard<std::mutex> lock(command_mutex_);
+        concurrent_zero = zero_publish_generation_ != zero_generation;
+      }
+      if (concurrent_zero) {
+        controller_.setPreemptiveBraking(false);
+        controller_.notifyZeroCommandPublished();
+        RCLCPP_WARN_THROTTLE(logger_, *clock_, 500,
+          "近距动态冲突：预安全制动试算期间并发发布零速，丢弃本次试算");
+        return false;
+      }
+      if (!trial_ok) {
+        RCLCPP_WARN_THROTTLE(logger_, *clock_, 500,
+          "近距动态冲突：预安全制动硬校验未通过，返回原停车流程");
+        return false;
+      }
+    } catch (const std::exception & error) {
+      controller_.setPreemptiveBraking(false);
+      RCLCPP_WARN_THROTTLE(logger_, *clock_, 500,
+        "近距动态冲突：预安全制动校验异常，返回原停车流程：%s", error.what());
+      return false;
+    }
+    preempt_guard_.activate(now);
+    RCLCPP_INFO(logger_,
+      "近距动态冲突：预安全制动硬校验通过，保留当前路径（最长%.1f秒）",
+      preempt_guard_.maxHoldSeconds());
+    return true;
+  }
+
   void stop(const std::string & reason)
   {
     clearStagedCandidate("stopped");
+    clearPreemptiveBraking();
     if (state_ == ExecutionState::RUNNING) {
       RCLCPP_INFO(logger_, "路径执行已停止，原因：%s", reason.c_str());
     }
@@ -311,6 +399,7 @@ public:
   void fail(const std::string & reason, ExecutionFailure kind = ExecutionFailure::SAFETY_OR_INPUT)
   {
     clearStagedCandidate("execution_failed");
+    clearPreemptiveBraking();
     if (minco_controller::active_recovery_profile) {minco_controller::active_recovery_profile->failed = true;}
     if (recovery_phase_ != RecoveryPhase::NONE) {completeRecovery(false, reason); return;}
     const bool had_path = path_.has_value();
@@ -355,6 +444,7 @@ public:
       stop("切换到新执行路径");
     } else {
       clearStagedCandidate("");
+      clearPreemptiveBraking();
     }
 
     identity_ = identity;
@@ -423,6 +513,7 @@ public:
       stop("切换到新连续时空轨迹");
     } else {
       clearStagedCandidate("");
+      clearPreemptiveBraking();
     }
     identity_ = identity;
     try {
@@ -453,24 +544,37 @@ public:
     PlanIdentity expected_identity,
     double plan_budget_s,
     double max_pos_error_m,
-    double max_vel_error_mps) const
+    double max_vel_error_mps,
+    std::string * failure_reason = nullptr) const
   {
+    const auto fail = [&](const char * reason) -> std::optional<ReplanAnchor> {
+        if (failure_reason) {*failure_reason = reason;}
+        return std::nullopt;
+      };
     if (state_ != ExecutionState::RUNNING || recovery_phase_ != RecoveryPhase::NONE ||
         emergency_stop_ || identity_ != expected_identity || !path_)
     {
-      return std::nullopt;
+      return fail("executor_not_running_or_identity_changed");
+    }
+    uint64_t zero_publish_generation = 0;
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      if (zero_command_published_.load(std::memory_order_seq_cst)) {
+        return fail("zero_command_published");
+      }
+      zero_publish_generation = zero_publish_generation_;
     }
     geometry_msgs::msg::PoseStamped pose;
     if (!costmap_->getRobotPose(pose)) {
-      return std::nullopt;
+      return fail("robot_pose_unavailable");
     }
     const auto grid = costmap_->view();
     if (!costmap_->isCurrent(*grid)) {
-      return std::nullopt;
+      return fail("map_not_current");
     }
     const int64_t now_ns = clock_->now().nanoseconds();
     if (now_ns <= 0) {
-      return std::nullopt;
+      return fail("clock_invalid");
     }
     const double clamped_budget = std::clamp(plan_budget_s, 0.02, 0.25);
     const int64_t anchor_ns = now_ns + static_cast<int64_t>(std::llround(clamped_budget * 1e9));
@@ -479,7 +583,7 @@ public:
     const auto footprint = costmap_->footprintInBaseFrame(pose.header.stamp);
     const double yaw = tf2::getYaw(pose.pose.orientation);
     if (!controller_.checkCurrentTrajectorySafeUntil(*grid, footprint, now_ns, anchor_ns, yaw)) {
-      return std::nullopt;
+      return fail("old_trajectory_unsafe_to_anchor");
     }
 
     ReplanAnchor anchor;
@@ -487,22 +591,32 @@ public:
     anchor.anchor_ros_ns = anchor_ns;
     anchor.max_pos_error_m = max_pos_error_m;
     anchor.max_vel_error_mps = max_vel_error_mps;
+    anchor.zero_publish_generation = zero_publish_generation;
     anchor.compute_deadline = TaskManager::Clock::now() +
       std::chrono::duration_cast<TaskManager::Clock::duration>(
         std::chrono::duration<double>(clamped_budget));
     if (!controller_.sampleCurrentReference(anchor_ns, anchor.pos, anchor.vel, anchor.acc)) {
-      return std::nullopt;
+      return fail("sample_current_reference_failed");
     }
     return anchor;
   }
 
   bool stageRollingCandidate(StagedRollingCandidate candidate)
   {
+    bool zero_invalidated = false;
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      zero_invalidated =
+        candidate.anchor.zero_publish_generation != zero_publish_generation_ ||
+        zero_command_published_.load(std::memory_order_seq_cst);
+    }
     if (emergency_stop_ || state_ != ExecutionState::RUNNING ||
-        recovery_phase_ != RecoveryPhase::NONE || candidate.parent_identity != identity_)
+        recovery_phase_ != RecoveryPhase::NONE || candidate.parent_identity != identity_ ||
+        zero_invalidated)
     {
       if (candidate.on_resolved) {
-        candidate.on_resolved(candidate.identity, false, "parent");
+        candidate.on_resolved(candidate.identity, false,
+          zero_invalidated ? "zero_published" : "parent");
       }
       return false;
     }
@@ -524,6 +638,17 @@ public:
         staged_candidate_->parent_identity != identity_)
     {
       clearStagedCandidate("parent");
+      return;
+    }
+    bool zero_invalidated = false;
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      zero_invalidated =
+        staged_candidate_->anchor.zero_publish_generation != zero_publish_generation_ ||
+        zero_command_published_.load(std::memory_order_seq_cst);
+    }
+    if (zero_invalidated) {
+      clearStagedCandidate("zero_published");
       return;
     }
     const int64_t half_tick_ns = static_cast<int64_t>(std::llround(0.5e9 / frequency_));
@@ -582,35 +707,57 @@ public:
           }
         }
       }
+    } else if (findPathSpacetimeConflict(
+        staged_candidate_->path, grid, staged_candidate_->path_clearance_m,
+        staged_candidate_->raw_check_speed_mps, 1.2).has_value())
+    {
+      RCLCPP_WARN(logger_, "锚点切轨被拒(collision)：回退路径动态预测时空冲突");
+      clearStagedCandidate("collision");
+      return;
     }
 
     // 原子切换：保留 MPC 上一帧控制量，无缝切换至新轨迹并通知任务管理器同步提交。
-    auto cand = std::move(*staged_candidate_);
-    staged_candidate_.reset();
+    StagedRollingCandidate cand;
+    bool commit_invalidated = false;
     try {
-      if (cand.timed_trajectory && cand.timed_trajectory->valid()) {
-        controller_.setTimedTrajectory(cand.timed_trajectory, true);
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      if (staged_candidate_->anchor.zero_publish_generation != zero_publish_generation_ ||
+          zero_command_published_.load(std::memory_order_seq_cst))
+      {
+        commit_invalidated = true;
       } else {
-        controller_.setPlan(cand.path, 0.0, 0.0, cand.connector_ranges, true, cand.anchor.vel);
+        cand = std::move(*staged_candidate_);
+        staged_candidate_.reset();
+        clearPreemptiveBraking();
+        if (cand.timed_trajectory && cand.timed_trajectory->valid()) {
+          controller_.setTimedTrajectory(cand.timed_trajectory, true);
+        } else {
+          controller_.setPlan(cand.path, 0.0, 0.0, cand.connector_ranges, true, cand.anchor.vel);
+        }
+        identity_ = cand.identity;
+        path_ = std::move(cand.path);
+        completion_wait_since_.reset();
       }
-      identity_ = cand.identity;
-      path_ = cand.path;
-      completion_wait_since_.reset();
-      if (cand.on_resolved) {
-        cand.on_resolved(cand.identity, true, "");
-      }
-      RCLCPP_INFO(logger_,
-        "锚点原子切轨生效(%s)：目标=%lu，版本=%lu，pos_err=%.3fm，vel_err=%.3fm/s",
-        (cand.timed_trajectory && cand.timed_trajectory->valid()) ? "TimedTrajectory" : "PathTrajectory",
-        static_cast<unsigned long>(identity_.goal_id),
-        static_cast<unsigned long>(identity_.plan_generation),
-        pos_err, vel_err);
     } catch (const std::exception & e) {
       RCLCPP_WARN(logger_, "锚点切轨执行异常：%s", e.what());
       if (cand.on_resolved) {
         cand.on_resolved(cand.identity, false, "commit_exception");
       }
+      return;
     }
+    if (commit_invalidated) {
+      clearStagedCandidate("zero_published");
+      return;
+    }
+    if (cand.on_resolved) {
+      cand.on_resolved(cand.identity, true, "");
+    }
+    RCLCPP_INFO(logger_,
+      "锚点原子切轨生效(%s)：目标=%lu，版本=%lu，pos_err=%.3fm，vel_err=%.3fm/s",
+      (cand.timed_trajectory && cand.timed_trajectory->valid()) ? "TimedTrajectory" : "PathTrajectory",
+      static_cast<unsigned long>(identity_.goal_id),
+      static_cast<unsigned long>(identity_.plan_generation),
+      pos_err, vel_err);
   }
 
   void checkStamp(const builtin_interfaces::msg::Time & stamp,
@@ -1278,6 +1425,20 @@ public:
         return;
       }
 
+      const auto guard_state = preempt_guard_.tick(TaskManager::Clock::now());
+      if (guard_state == PreemptiveBrakeGuard::TickState::HOLD_EXCEEDED) {
+        clearPreemptiveBraking();
+        fail("预安全制动超过看门狗最大持有时间，撤销路径停车",
+          ExecutionFailure::PREEMPTIVE_BRAKE_FAILED);
+        return;
+      }
+      if (guard_state == PreemptiveBrakeGuard::TickState::RELEASED) {
+        clearPreemptiveBraking();
+        RCLCPP_INFO(logger_, "预安全制动解除：动态风险事件已清除，恢复正常轨迹执行");
+      } else if (guard_state == PreemptiveBrakeGuard::TickState::ACTIVE) {
+        controller_.setPreemptiveBraking(true);
+      }
+
       const auto began = TaskManager::Clock::now();
       if (zero_command_published_) {
         controller_.notifyZeroCommandPublished();
@@ -1353,9 +1514,11 @@ public:
     } catch (const ConnectorTraversalInterrupted & exception) {
       fail(exception.what(), ExecutionFailure::CONNECTOR_TRAVERSAL_INTERRUPTED);
     } catch (const minco_controller::PredictedCollision & exception) {
-      fail(exception.what(), ExecutionFailure::MPC_PREDICTION_COLLISION);
+      fail(exception.what(), preempt_guard_.active() ?
+        ExecutionFailure::PREEMPTIVE_BRAKE_FAILED : ExecutionFailure::MPC_PREDICTION_COLLISION);
     } catch (const minco_controller::ControllerInfeasible & exception) {
-      fail(exception.what(), ExecutionFailure::CONTROLLER_INFEASIBLE);
+      fail(exception.what(), preempt_guard_.active() ?
+        ExecutionFailure::PREEMPTIVE_BRAKE_FAILED : ExecutionFailure::CONTROLLER_INFEASIBLE);
     } catch (const std::exception & exception) {
       fail(exception.what());
     }
@@ -1403,7 +1566,8 @@ public:
   rclcpp::TimerBase::SharedPtr watchdog_;
   std::atomic<bool> emergency_stop_{false};
   std::atomic<bool> zero_command_published_{true};
-  std::mutex command_mutex_;
+  uint64_t zero_publish_generation_{0};
+  mutable std::mutex command_mutex_;
   rclcpp::Logger logger_;
   rclcpp::Clock::SharedPtr clock_;
   double frequency_;
@@ -1414,6 +1578,7 @@ public:
   std::optional<TaskManager::Clock::time_point> completion_wait_since_;
   std::optional<TaskManager::Clock::time_point> map_update_since_;
   minco_controller::MincoMpcController controller_;
+  PreemptiveBrakeGuard preempt_guard_;
   std::optional<nav_msgs::msg::Path> path_;
   std::optional<StagedRollingCandidate> staged_candidate_;
   int64_t last_tick_ros_ns_{0};
@@ -1479,10 +1644,11 @@ std::optional<ReplanAnchor> PathExecutor::computeReplanAnchor(
   PlanIdentity expected_identity,
   double plan_budget_s,
   double max_pos_error_m,
-  double max_vel_error_mps) const
+  double max_vel_error_mps,
+  std::string * failure_reason) const
 {
   return impl_->computeReplanAnchor(
-    expected_identity, plan_budget_s, max_pos_error_m, max_vel_error_mps);
+    expected_identity, plan_budget_s, max_pos_error_m, max_vel_error_mps, failure_reason);
 }
 
 bool PathExecutor::stageRollingCandidate(StagedRollingCandidate candidate)
@@ -1510,6 +1676,21 @@ bool PathExecutor::recoveryBraking() const
 double PathExecutor::measuredSpeed() const
 {
   return impl_->last_measured_speed_;
+}
+
+bool PathExecutor::controllerYielding() const
+{
+  return impl_->controller_.isYielding();
+}
+
+bool PathExecutor::tryPreemptiveBraking(PlanIdentity expected_identity)
+{
+  return impl_->tryPreemptiveBraking(expected_identity);
+}
+
+bool PathExecutor::preemptiveBraking() const
+{
+  return impl_->preempt_guard_.active();
 }
 
 double PathExecutor::normalBrakingDeceleration() const

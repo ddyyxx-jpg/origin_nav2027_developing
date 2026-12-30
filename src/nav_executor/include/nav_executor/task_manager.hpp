@@ -54,6 +54,7 @@ enum class PlanningFailure
   TIMEOUT,                // 全局规划超时
   MAP_UNAVAILABLE,        // 地图或传感器失效、未就绪或地图服务重启
   MAP_CHANGED_TRANSIENT,  // 规划完成但复检时因动态地图更新失效（瞬态，可快速重试）
+  DYNAMIC_BLOCKED_TRANSIENT,  // 规划结果与移动目标预测冲突（瞬态，不消耗规划失败预算）
   TF_UNAVAILABLE,         // 机器人位姿或坐标变换不可用
   START_BLOCKED,          // 起点净空不足或碰撞
   GOAL_UNREACHABLE,       // 目标被占或不可达
@@ -145,6 +146,7 @@ struct ReplanAnchor
   Eigen::Vector2d acc{0.0, 0.0};
   double max_pos_error_m{0.15};
   double max_vel_error_mps{0.40};
+  uint64_t zero_publish_generation{0};
   std::chrono::steady_clock::time_point compute_deadline{};
 };
 
@@ -281,6 +283,11 @@ public:
     return transient_planning_failures_;
   }
 
+  unsigned int dynamicPlanningFailures() const
+  {
+    return dynamic_planning_failures_;
+  }
+
   TaskState state() const
   {
     return state_;
@@ -339,6 +346,7 @@ private:
   unsigned int planning_failures_{0};
   unsigned int max_planning_failures_{3};
   unsigned int transient_planning_failures_{0};
+  unsigned int dynamic_planning_failures_{0};
   unsigned int max_transient_failures_{10};
   nav_msgs::msg::Path recovery_route_;
   Clock::time_point recovery_resume_at_{}, recovery_progress_at_{};

@@ -23,4 +23,8 @@ bool pathIsClear(
 bool pathIsClearStatic(
   const nav_msgs::msg::Path & path, const map_server::MapView & grid, double radius,
   double begin = 0.0);
+// 无 TimedTrajectory 的路径按弧长/保守速度估计到达时间，复检 MOVING 目标的 CA-KF 时空碰撞。
+std::optional<double> findPathSpacetimeConflict(
+  const nav_msgs::msg::Path & path, const map_server::MapView & grid, double radius,
+  double speed_mps, double horizon_s);
 } // 命名空间 nav_executor

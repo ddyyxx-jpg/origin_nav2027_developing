@@ -1,15 +1,25 @@
 #include "map_server/costmap_generator.hpp"
 #include "map_server/edt_2d.hpp"
 #include "map_server/footprint.hpp"
+#include "map_server/map_client.hpp"
 #include "map_server/map_view.hpp"
+#include "map_server/msg/derived_map.hpp"
+#include "map_server/msg/dynamic_obstacles.hpp"
+#include "map_server/msg/map_status.hpp"
+#include "map_server/msg/static_map.hpp"
+#include "minco_controller/minco_mpc_controller.hpp"
 #include "minco_controller/mpc_solver.hpp"
 #include "minco_controller/path_trajectory.hpp"
 #include "minco_controller/timed_trajectory.hpp"
 #include "minco_controller/trajectory_safety.hpp"
+#include "rclcpp/executors/single_threaded_executor.hpp"
+#include "rclcpp/rclcpp.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <gtest/gtest.h>
 #include <memory>
+#include <thread>
 
 namespace minco_controller
 {
@@ -61,6 +71,97 @@ map_server::MapView makeEmptyMapWithTrack(const map_server::TrackedObstacle & tr
   return map_server::MapView(statics, derived);
 }
 
+nav_msgs::msg::MapMetaData makeMapInfo()
+{
+  nav_msgs::msg::MapMetaData info;
+  info.width = 120;
+  info.height = 120;
+  info.resolution = 0.05f;
+  info.origin.position.x = 0.0;
+  info.origin.position.y = 0.0;
+  info.origin.orientation.w = 1.0;
+  return info;
+}
+
+map_server::msg::StaticMap makeStaticMapMsg(
+  const map_server::MapSettings & settings, const rclcpp::Time & stamp)
+{
+  map_server::msg::StaticMap msg;
+  msg.header.frame_id = "map";
+  msg.header.stamp = stamp;
+  msg.producer_id = 1;
+  msg.info = makeMapInfo();
+  msg.occupancy.assign(120u * 120u, 0);
+  msg.region_id.assign(120u * 120u, map_server::INVALID_REGION);
+  msg.footprint = settings.footprint;
+  msg.footprint_frame = settings.footprint_frame;
+  return msg;
+}
+
+map_server::msg::DerivedMap makeDerivedMapMsg(
+  const map_server::MapSettings & settings, const rclcpp::Time & stamp)
+{
+  map_server::GridGeometry g{120, 120, 0.05, 0.0, 0.0};
+  auto derived = std::make_shared<map_server::DerivedMaps>();
+  derived->geometry = g;
+  derived->version = 1;
+  derived->input_version = 1;
+  derived->dynamic_version = 1;
+  derived->fused_obstacles = {g, std::vector<uint8_t>(g.size(), 0)};
+  derived->distance_field = map_server::preciseEdt(derived->fused_obstacles);
+  map_server::CostmapOptions options;
+  options.robot_radius = settings.robot_radius;
+  options.inflation_radius = settings.inflation_radius;
+  options.cost_scaling_factor = settings.cost_scaling_factor;
+  map_server::generateCosts(*derived, options);
+  derived->generated_at_s = stamp.seconds();
+
+  map_server::msg::DerivedMap msg;
+  msg.header.frame_id = "map";
+  msg.header.stamp = stamp;
+  msg.producer_id = 1;
+  msg.info = makeMapInfo();
+  msg.version = 1;
+  msg.input_version = 1;
+  msg.dynamic_version = 1;
+  msg.fused_obstacles = derived->fused_obstacles.data;
+  msg.distance_field = derived->distance_field.data;
+  msg.costmap = derived->costmap.data;
+  msg.collision_mask = derived->collision_mask.data;
+  msg.generated_at_s = derived->generated_at_s;
+  msg.grid_margin_m = derived->grid_margin_m;
+  msg.hard_radius_m = derived->hard_radius_m;
+  msg.robot_radius_m = derived->robot_radius_m;
+  msg.inflation_radius_m = derived->inflation_radius_m;
+  msg.cost_scaling_factor = derived->cost_scaling_factor;
+  return msg;
+}
+
+map_server::msg::DynamicObstacles makeDynamicObstaclesMsg(const rclcpp::Time & stamp)
+{
+  map_server::msg::DynamicObstacles msg;
+  msg.header.frame_id = "map";
+  msg.header.stamp = stamp;
+  msg.producer_id = 1;
+  msg.version = 1;
+  msg.input_version = 1;
+  msg.stamp_s = stamp.seconds();
+  return msg;
+}
+
+map_server::msg::MapStatus makeMapStatusMsg(const rclcpp::Time & stamp)
+{
+  map_server::msg::MapStatus msg;
+  msg.header.frame_id = "map";
+  msg.header.stamp = stamp;
+  msg.producer_id = 1;
+  msg.derived_version = 1;
+  msg.dynamic_version = 1;
+  msg.input_version = 1;
+  msg.health.cloud = 0;
+  return msg;
+}
+
 TEST(DynamicSafetyTest, RollingAnchorUsesMeasuredPredictionAndActuationDelay)
 {
   const std::vector<State> states{
@@ -100,6 +201,135 @@ TEST(DynamicSafetyTest, BrakingSeedKeepsMovingUnderHardClearance)
   for (const auto & state : states) {EXPECT_LE(state.x, 0.180001);}
   auto invalid = [](const Eigen::Vector2d &, double, CostLinearization &) {return false;};
   EXPECT_FALSE(solver.solve({}, ref, u, &states, invalid, nullptr, {}, {}, motion));
+}
+
+TEST(DynamicSafetyTest, TrialSolveDoesNotCommitControlHistory)
+{
+  MPCConfig config;
+  config.use_acc_constraints = true;
+  MpcSolver solver(config);
+  std::vector<ReferencePoint> ref(config.horizon);
+  for (auto & r : ref) {
+    r.pos.x() = 1.0;
+    r.vel.x() = 1.0;
+  }
+  Control u;
+  ASSERT_TRUE(solver.solve({}, ref, u));
+  EXPECT_TRUE(solver.getLastControl().isZero());
+  Control published;
+  published.vx = 0.5;
+  solver.setPreviousControl(published);
+  ASSERT_TRUE(solver.solve({}, ref, u));
+  EXPECT_TRUE(solver.getLastControl().isApprox(Eigen::Vector3d(0.5, 0.0, 0.0)));
+}
+
+TEST(DynamicSafetyTest, PreemptiveTrialUsesPublishedOrSyncedZeroControlHistory)
+{
+  MPCConfig config;
+  config.use_acc_constraints = true;
+  MpcSolver solver(config);
+  std::vector<ReferencePoint> ref(config.horizon);
+  for (auto & r : ref) {
+    r.pos.x() = 1.0;
+    r.vel.x() = 0.6;
+  }
+  Control from_zero;
+  ASSERT_TRUE(solver.solve({}, ref, from_zero));
+  EXPECT_TRUE(solver.getLastControl().isZero());
+
+  Control published;
+  published.vx = 0.6;
+  solver.setPreviousControl(published);
+  Control from_published;
+  ASSERT_TRUE(solver.solve({}, ref, from_published));
+  EXPECT_TRUE(solver.getLastControl().isApprox(Eigen::Vector3d(0.6, 0.0, 0.0)));
+  EXPECT_GT(from_published.vx, from_zero.vx + 0.1);
+
+  // 实际发布零速后同步清零：下一次试算恢复零控制历史，且候选控制量不会提交为历史。
+  solver.setPreviousControl(Control{});
+  Control from_synced_zero;
+  ASSERT_TRUE(solver.solve({}, ref, from_synced_zero));
+  EXPECT_TRUE(solver.getLastControl().isZero());
+  EXPECT_NEAR(from_synced_zero.vx, from_zero.vx, 1e-9);
+  EXPECT_LT(from_synced_zero.vx, from_published.vx);
+}
+
+TEST(DynamicSafetyTest, PreemptiveTrialDoesNotCommitPendingPrediction)
+{
+  if (!rclcpp::ok()) {rclcpp::init(0, nullptr);}
+  {
+    auto node = std::make_shared<rclcpp::Node>("preemptive_zero_controller_test");
+    node->declare_parameter("controller_frequency", 20.0);
+    auto costmap = std::make_shared<map_server::MapClient>("preemptive_zero_costmap_test");
+    auto publisher_node = std::make_shared<rclcpp::Node>("preemptive_zero_map_publisher");
+    const auto map_qos = rclcpp::QoS(1).reliable().transient_local();
+    auto static_pub = publisher_node->create_publisher<map_server::msg::StaticMap>(
+      "/map_server/static", map_qos);
+    auto derived_pub = publisher_node->create_publisher<map_server::msg::DerivedMap>(
+      "/map_server/derived", map_qos);
+    auto dynamic_pub = publisher_node->create_publisher<map_server::msg::DynamicObstacles>(
+      "/map_server/dynamic", map_qos);
+    auto status_pub = publisher_node->create_publisher<map_server::msg::MapStatus>(
+      "/map_server/status", map_qos);
+    const auto initial_stamp = publisher_node->now();
+    const auto static_msg = makeStaticMapMsg(costmap->settings(), initial_stamp);
+    const auto derived_msg = makeDerivedMapMsg(costmap->settings(), initial_stamp);
+
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(costmap);
+    const auto started = std::chrono::steady_clock::now();
+    while (!costmap->isCurrent() &&
+      std::chrono::steady_clock::now() - started < std::chrono::seconds(5))
+    {
+      const auto stamp = publisher_node->now();
+      static_pub->publish(static_msg);
+      derived_pub->publish(derived_msg);
+      dynamic_pub->publish(makeDynamicObstaclesMsg(stamp));
+      status_pub->publish(makeMapStatusMsg(stamp));
+      executor.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(costmap->isCurrent());
+
+    MincoMpcController controller;
+    controller.initialize(node, "MPC", costmap);
+    nav_msgs::msg::Path path;
+    path.header.frame_id = "map";
+    for (int i = 0; i <= 20; ++i) {
+      geometry_msgs::msg::PoseStamped pose;
+      pose.header.frame_id = "map";
+      pose.pose.position.x = 1.0 + 3.0 * static_cast<double>(i) / 20.0;
+      pose.pose.position.y = 2.0;
+      pose.pose.orientation.w = 1.0;
+      path.poses.push_back(pose);
+    }
+    controller.setPlan(path);
+
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header.frame_id = "map";
+    pose.pose.position.x = 1.0;
+    pose.pose.position.y = 2.0;
+    pose.pose.orientation.w = 1.0;
+    geometry_msgs::msg::Twist speed;
+    speed.linear.x = 0.5;
+    nav_msgs::msg::Path prediction;
+    const auto command = controller.computeVelocityCommands(pose, speed, &prediction);
+    EXPECT_TRUE(std::isfinite(command.twist.linear.x));
+    EXPECT_FALSE(prediction.poses.empty());
+    controller.notifyCommandPublished();
+    Eigen::Vector2d pos, vel, acc;
+    const int64_t query_ns = node->now().nanoseconds();
+    ASSERT_TRUE(controller.sampleCurrentReference(query_ns, pos, vel, acc));
+
+    // 模拟实际发布零速后的同步：已提交预测被清空。
+    controller.notifyZeroCommandPublished();
+    EXPECT_FALSE(controller.sampleCurrentReference(query_ns, pos, vel, acc));
+
+    // 首次预制动试算只生成待发布候选，不得提前提交预测轨迹。
+    ASSERT_TRUE(controller.tryPreemptiveBraking(pose, speed));
+    EXPECT_FALSE(controller.sampleCurrentReference(node->now().nanoseconds(), pos, vel, acc));
+  }
+  rclcpp::shutdown();
 }
 
 TEST(DynamicSafetyTest, DeepPenetrationAlwaysGeneratesDynamicSafetyPlane)

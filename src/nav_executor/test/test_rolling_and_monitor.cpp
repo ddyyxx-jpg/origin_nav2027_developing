@@ -1,10 +1,14 @@
 #include "map_server/costmap_generator.hpp"
 #include "map_server/edt_2d.hpp"
+#include "map_server/map_client.hpp"
 #include "map_server/map_view.hpp"
 #include "minco_controller/timed_trajectory.hpp"
 #include "nav_executor/path_collision.hpp"
+#include "nav_executor/path_executor.hpp"
+#include "nav_executor/preemptive_brake_guard.hpp"
 #include "nav_executor/route_monitor.hpp"
 #include "nav_executor/task_manager.hpp"
+#include "rclcpp/rclcpp.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -40,6 +44,84 @@ topology_global_planner::TopologyPlan makeNormalPlan(double x0, double x1, doubl
   plan.full_path.poses = seg.path.poses;
   plan.segments.push_back(std::move(seg));
   return plan;
+}
+
+TEST(RollingAndMonitorTest, PreemptiveBrakeGuardLeaseAndWatchdog)
+{
+  using Clock = PreemptiveBrakeGuard::Clock;
+  const auto t0 = Clock::time_point{};
+  PreemptiveBrakeGuard guard(2.0, 0.5);
+  EXPECT_FALSE(guard.active());
+  EXPECT_EQ(guard.tick(t0), PreemptiveBrakeGuard::TickState::INACTIVE);
+
+  guard.activate(t0);
+  ASSERT_TRUE(guard.active());
+  EXPECT_EQ(guard.tick(t0 + std::chrono::milliseconds(400)),
+    PreemptiveBrakeGuard::TickState::ACTIVE);
+  EXPECT_TRUE(guard.refresh(t0 + std::chrono::milliseconds(400)));
+  EXPECT_EQ(guard.tick(t0 + std::chrono::milliseconds(800)),
+    PreemptiveBrakeGuard::TickState::ACTIVE);
+
+  // 风险事件消失超过租约后自动解除，允许恢复正常轨迹。
+  EXPECT_EQ(guard.tick(t0 + std::chrono::milliseconds(950)),
+    PreemptiveBrakeGuard::TickState::RELEASED);
+  EXPECT_FALSE(guard.active());
+
+  // 持续刷新租约也不能突破最大持有时间，避免永久挂旧路径。
+  guard.activate(t0);
+  for (int i = 1; i <= 4; ++i) {
+    ASSERT_TRUE(guard.refresh(t0 + std::chrono::milliseconds(400 * i)));
+  }
+  EXPECT_EQ(guard.tick(t0 + std::chrono::milliseconds(2100)),
+    PreemptiveBrakeGuard::TickState::HOLD_EXCEEDED);
+  EXPECT_FALSE(guard.active());
+  EXPECT_FALSE(guard.refresh(t0 + std::chrono::milliseconds(2200)));
+}
+
+TEST(RollingAndMonitorTest, ZeroPublishInvalidatesStaleRollingAnchor)
+{
+  if (!rclcpp::ok()) {rclcpp::init(0, nullptr);}
+  auto node = std::make_shared<rclcpp::Node>("zero_publish_anchor_test");
+  node->declare_parameter("xy_goal_tolerance", 0.3);
+  node->declare_parameter("stopped_velocity_tolerance", 0.05);
+  auto costmap = std::make_shared<map_server::MapClient>("zero_publish_map_test");
+  bool failed = false;
+  PathExecutor executor(
+    node, costmap, [] {return true;},
+    [&](PlanIdentity, const std::string &, ExecutionFailure) {failed = true;},
+    [](PlanIdentity) {}, [](PlanIdentity) {return true;},
+    [](PlanIdentity, const geometry_msgs::msg::PoseStamped &) {},
+    [](PlanIdentity, const geometry_msgs::msg::PoseStamped &, const geometry_msgs::msg::Twist &) {},
+    [](PlanIdentity, bool, const std::string &) {});
+  const PlanIdentity identity{1, 1};
+  ASSERT_TRUE(executor.acceptPath(makeNormalPlan(1.0, 4.0, 2.0).full_path, identity));
+  std::string reason;
+  EXPECT_FALSE(executor.computeReplanAnchor(identity, 0.05, 0.1, 0.1, &reason).has_value());
+  EXPECT_EQ(reason, "zero_command_published");
+
+  // 零速发布后，旧代次锚点不得进入滚动切轨候选队列。
+  StagedRollingCandidate candidate;
+  candidate.identity = PlanIdentity{1, 2};
+  candidate.parent_identity = identity;
+  candidate.path = makeNormalPlan(1.0, 4.0, 2.1).full_path;
+  candidate.anchor.zero_publish_generation = 0;
+  bool resolved = false;
+  bool accepted = false;
+  std::string resolved_reason;
+  candidate.on_resolved = [&](PlanIdentity, bool ok, const std::string & why) {
+      resolved = true;
+      accepted = ok;
+      resolved_reason = why;
+    };
+  EXPECT_FALSE(executor.stageRollingCandidate(std::move(candidate)));
+  EXPECT_TRUE(resolved);
+  EXPECT_FALSE(accepted);
+  EXPECT_EQ(resolved_reason, "zero_published");
+  EXPECT_FALSE(failed);
+  executor.stop("test_done");
+  costmap.reset();
+  node.reset();
+  rclcpp::shutdown();
 }
 
 TEST(RollingAndMonitorTest, TaskManagerStageCommitAndSingleFlightCoalescing)
@@ -307,6 +389,40 @@ TEST(RollingAndMonitorTest, TransientMapChangeAfterEscapeDoesNotRestartRecovery)
   EXPECT_EQ(tm.state(), TaskState::RECOVERY_PENDING);
 }
 
+TEST(RollingAndMonitorTest, DynamicBlockedTransientDoesNotConsumePlanningFailureBudget)
+{
+  TaskManager tm(0.05, 1.0, 0.5, 1, 0.05, 0.10);
+  auto now = TaskManager::Clock::now();
+  const auto start = makePose(1.0, 2.0);
+  ASSERT_TRUE(tm.setGoal(makePose(6.0, 2.0)));
+  auto req = tm.nextRequest(true, now, start, 0.5);
+  ASSERT_TRUE(req);
+  PlanningResult initial;
+  initial.identity = req->identity;
+  initial.plan = makeConnectorPlan();
+  ASSERT_TRUE(tm.accept(initial, now));
+
+  ASSERT_TRUE(tm.routeInvalid({tm.identity(), ReplanReason::MPC_PREDICTED_COLLISION}, now));
+  now += std::chrono::milliseconds(100);
+  req = tm.nextRequest(true, now, start, 0.5);
+  ASSERT_TRUE(req);
+  PlanningResult blocked;
+  blocked.identity = req->identity;
+  blocked.failure = PlanningFailure::DYNAMIC_BLOCKED_TRANSIENT;
+  blocked.error = "temporary dynamic conflict";
+  ASSERT_TRUE(tm.accept(blocked, now));
+  EXPECT_EQ(tm.state(), TaskState::FAILED);
+  EXPECT_EQ(tm.transientPlanningFailures(), 0u);
+  EXPECT_EQ(tm.dynamicPlanningFailures(), 1u);
+  EXPECT_EQ(tm.lastPlanningFailure(), PlanningFailure::DYNAMIC_BLOCKED_TRANSIENT);
+
+  // 即使 max_planning_failures=1，动态瞬态失败也不得直接进入 TERMINAL_FAILED；
+  // 短退避后应能重新发起请求。
+  now += std::chrono::milliseconds(160);
+  req = tm.nextRequest(true, now, start, 0.5);
+  EXPECT_TRUE(req.has_value());
+}
+
 TEST(RollingAndMonitorTest, TaskManagerRetreatsToConnectorEntryAfterThreeFailedRecoveries)
 {
   TaskManager tm(0.05, 0.5, 0.5, 3, 0.05, 0.10);
@@ -476,6 +592,87 @@ RouteMonitorConfig simSpacetimeMonitorConfig()
   cfg.dynamic_soft_margin_m = 0.20;
   cfg.ca_prediction_horizon_s = 1.5;
   return cfg;
+}
+
+map_server::TrackedObstacle makeMovingTrack(
+  const Eigen::Vector2d & position, const Eigen::Vector2d & velocity)
+{
+  map_server::TrackedObstacle track;
+  track.id = 9;
+  track.state = map_server::TrackState::MOVING;
+  track.position = position;
+  track.velocity = velocity;
+  track.radius_m = 0.25;
+  return track;
+}
+
+TEST(RollingAndMonitorTest, DynamicBlocksPreserveMapRetryBudget)
+{
+  TaskManager tm(0.02, 1.0, 2.0, 1);
+  auto now = TaskManager::Clock::now();
+  ASSERT_TRUE(tm.setGoal(makePose(8, 2)));
+  for (int i = 0; i <= 10; ++i) {
+    auto req = tm.nextRequest(true, now, makePose(1, 2), 0.5);
+    ASSERT_TRUE(req);
+    PlanningResult failed;
+    failed.identity = req->identity;
+    failed.error = "Temporary obstruction";
+    failed.failure = i < 10 ? PlanningFailure::DYNAMIC_BLOCKED_TRANSIENT :
+      PlanningFailure::MAP_CHANGED_TRANSIENT;
+    tm.accept(failed, now);
+    EXPECT_NE(tm.state(), TaskState::TERMINAL_FAILED);
+    now += std::chrono::seconds(3);
+  }
+}
+
+TEST(RollingAndMonitorTest, RawPathDetectsConflictAtEndpoint)
+{
+  map_server::TrackedObstacle track = makeMovingTrack({0.0, 0.0}, {-1.0, 0.0});
+  const double separation = 0.15 + track.predictRadius(1.0) - 0.02;
+  track.position = Eigen::Vector2d(3.0 + separation, 3.0);
+  const auto map = makeDynamicMap({track});
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  path.poses = {makePose(1, 3), makePose(2, 3)};
+  ASSERT_LT((track.predictPosition(1.0) - Eigen::Vector2d(2, 3)).norm(),
+    0.15 + track.predictRadius(1.0));
+  EXPECT_TRUE(findPathSpacetimeConflict(path, map, 0.15, 1.0, 1.5).has_value());
+}
+
+TEST(RollingAndMonitorTest, RawPathDetectsBetweenSampleConflict)
+{
+  map_server::TrackedObstacle track = makeMovingTrack({2.35, 3.42}, {-2.0, 0.0});
+  const auto map = makeDynamicMap({track});
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  path.poses = {makePose(1, 3), makePose(2, 3)};
+  ASSERT_LT((track.predictPosition(0.45) - Eigen::Vector2d(1.45, 3)).norm(),
+    0.15 + track.predictRadius(0.45));
+  EXPECT_TRUE(findPathSpacetimeConflict(path, map, 0.15, 1.0, 1.5).has_value());
+}
+
+TEST(RollingAndMonitorTest, RawPathDetectsConflictBetweenQuarterSteps)
+{
+  map_server::TrackedObstacle track = makeMovingTrack({2.70, 3.428}, {-3.0, 0.0});
+  const auto map = makeDynamicMap({track});
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  path.poses = {makePose(1, 3), makePose(2, 3)};
+  ASSERT_LT((track.predictPosition(0.425) - Eigen::Vector2d(1.425, 3)).norm(),
+    0.15 + track.predictRadius(0.425));
+  EXPECT_TRUE(findPathSpacetimeConflict(path, map, 0.15, 1.0, 1.5).has_value());
+}
+
+TEST(RollingAndMonitorTest, CoMovingTrackGrowsIntoClearanceAtPathEnd)
+{
+  map_server::TrackedObstacle track = makeMovingTrack({1.0, 3.476}, {1.0, 0.0});
+  const auto map = makeDynamicMap({track});
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  path.poses = {makePose(1, 3), makePose(2, 3)};
+  ASSERT_GT(0.476, 0.15 + track.predictRadius(0.9));
+  ASSERT_LT(0.476, 0.15 + track.predictRadius(1.0));
+  EXPECT_TRUE(findPathSpacetimeConflict(path, map, 0.15, 1.0, 1.5).has_value());
 }
 
 TEST(RollingAndMonitorTest, StaggeredCrossingProducesNoSpuriousReplanEvent)

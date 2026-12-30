@@ -166,6 +166,11 @@ void MincoMpcController::reset()
   plan_frame_.clear();
   progress_time_ = 0.0;
   recovery_mode_ = false;
+  yielding_ = false;
+  preemptive_braking_ = false;
+  has_pending_control_ = false;
+  pending_prediction_.clear();
+  pending_prediction_valid_ = false;
   recovery_contacts_ = {};
   recovery_acceleration_ = 0.0;
 }
@@ -173,7 +178,30 @@ void MincoMpcController::reset()
 
 void MincoMpcController::notifyZeroCommandPublished()
 {
+  has_pending_control_ = false;
+  pending_prediction_.clear();
+  pending_prediction_valid_ = false;
+  prediction_.clear();
+  last_sample_ros_ns_ = 0;
   if (solver_) {solver_->setPreviousControl(Control{});}
+}
+
+
+void MincoMpcController::notifyCommandPublished()
+{
+  if (solver_ && has_pending_control_) {
+    solver_->setPreviousControl(pending_control_);
+    if (pending_prediction_valid_) {
+      last_sample_ros_ns_ = pending_sample_ros_ns_;
+      prediction_ = std::move(pending_prediction_);
+    } else {
+      last_sample_ros_ns_ = 0;
+      prediction_.clear();
+    }
+    has_pending_control_ = false;
+    pending_prediction_.clear();
+    pending_prediction_valid_ = false;
+  }
 }
 
 
@@ -286,6 +314,11 @@ void MincoMpcController::setPlan(
   }
 
   prediction_.clear();
+  has_pending_control_ = false;
+  pending_prediction_.clear();
+  pending_prediction_valid_ = false;
+  yielding_ = false;
+  preemptive_braking_ = false;
   recovery_mode_ = recovery;
   recovery_acceleration_ = recovery ? recovery_acceleration : 0.0;
 
@@ -314,9 +347,14 @@ void MincoMpcController::setTimedTrajectory(
     progress_time_ = 0.0;
   }
   recovery_mode_ = false;
+  yielding_ = false;
+  preemptive_braking_ = false;
   recovery_acceleration_ = 0.0;
   trajectory_.clear();  // 与 PathTrajectory 严格互斥
   prediction_.clear();
+  has_pending_control_ = false;
+  pending_prediction_.clear();
+  pending_prediction_valid_ = false;
   plan_frame_ = trajectory->frameId();
   timed_trajectory_ = std::move(trajectory);
 }
@@ -434,6 +472,55 @@ void MincoMpcController::checkPrediction(
 }
 
 
+std::vector<ReferencePoint> MincoMpcController::makeBrakingReference(
+  const State & observed, const State & current) const
+{
+  std::vector<ReferencePoint> reference;
+  reference.reserve(static_cast<size_t>(config_.horizon));
+  const double speed = std::hypot(observed.vx, observed.vy);
+  const double decel = std::max(0.5, std::min({normal_braking_deceleration_,
+    config_.ax_max, -config_.ax_min, config_.ay_max, -config_.ay_min}));
+  const Eigen::Vector2d dir = speed > 1e-6
+    ? Eigen::Vector2d(observed.vx / speed, observed.vy / speed)
+    : Eigen::Vector2d(std::cos(current.yaw), std::sin(current.yaw));
+  // 与名义执行延迟对齐：延迟期间保持实测速度，随后按统一减速度减速到零。
+  for (int k = 0; k < config_.horizon; ++k) {
+    const double tau = static_cast<double>(k + 1) * config_.dt;
+    const double remaining = std::max(0.0, speed - decel * tau);
+    const double braking_dist = (speed * speed - remaining * remaining) / (2.0 * decel);
+    const double dist = speed * control_delay_ + braking_dist;
+    ReferencePoint point;
+    point.pos = Eigen::Vector2d(observed.x, observed.y) + dir * dist;
+    point.vel = dir * remaining;
+    point.path_tangent_yaw = current.yaw;
+    point.heading_yaw = current.yaw;
+    point.yaw_rate = small_gyro_mode_ ? fixed_wz_ : 0.0;
+    reference.push_back(point);
+  }
+  return reference;
+}
+
+void MincoMpcController::setPreemptiveBraking(bool enabled)
+{
+  preemptive_braking_ = enabled;
+  if (!enabled) {yielding_ = false;}
+}
+
+bool MincoMpcController::tryPreemptiveBraking(
+  const geometry_msgs::msg::PoseStamped & pose,
+  const geometry_msgs::msg::Twist & measured_speed)
+{
+  preemptive_braking_ = true;
+  try {
+    computeVelocityCommands(pose, measured_speed, nullptr);
+  } catch (...) {
+    preemptive_braking_ = false;
+    yielding_ = false;
+    return false;
+  }
+  return preemptive_braking_ && yielding_;
+}
+
 geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   const geometry_msgs::msg::PoseStamped & pose, 
   const geometry_msgs::msg::Twist & measured_speed,
@@ -519,13 +606,15 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   in_plan.yaw = observed.yaw - offset;
 
   const int64_t ros_now_ns = node->now().nanoseconds();
-  prediction_.clear();
+  yielding_ = false;
 
   std::vector<ReferencePoint> reference;
   reference.reserve(config_.horizon);
   double previous_yaw = current.yaw;
 
-  if (use_timed) {
+  if (preemptive_braking_) {
+    reference = makeBrakingReference(observed, current);
+  } else if (use_timed) {
     // 直接消费 L3 连续时空轨迹：严格按 ROS 时钟采样，禁止二次梯形重参数化。
     const double total_dur = timed_trajectory_->duration();
     const double t_clock = std::clamp(
@@ -732,32 +821,17 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   command_model.deadzone = recovery_mode_ ? 0.0 : deadzone_; // Recovery 时禁用死区，避免低初速度被清零。
   command_model.fixed_angular_velocity = small_gyro_mode_;
   command_model.fixed_wz = fixed_wz_;
-  recoveryStage("solver");
-  
-  if (!solver_->solve(current, reference, control, &prediction, sample_cost, &observed,
-    sample_envelope, command_model, sample_motion))
-  {
-    throw ControllerInfeasible("局部控制求解失败：" + solver_->lastStatusMessage() +
-      "（状态码=" + std::to_string(solver_->lastStatus()) + "）");
-  }
-  // QP 已输出最终全局速度；不再在求解后做相位旋转、限幅或死区截断。
-  // observed 与 (observed -> current) 已在延迟安全阶段完成检查；
-  // prediction[0] 即 current，prediction[1] 即 next，从索引 1 起覆盖全部预测段（含 current -> next）。
-  recoveryStage("prediction_safety");
-  {
-    RecoveryTimer prediction_timer(RecoveryMetric::PREDICTED_PATH);
-    checkPrediction(prediction, "预测轨迹检查", field, 1, control_delay_, config_.dt);
-  }
-  {
+
+  const auto apply_final_safety = [&](const Control & candidate) {
     RecoveryTimer final_timer(RecoveryMetric::FINAL);
     recoveryStage("final_safety");
     // 同时覆盖平移和转动，以及 [0, delay] 内所有执行延迟，不再使用外接圆。
     try {
       if (recovery_mode_) {
-        if (std::abs(control.omega) > 1e-6) {
+        if (std::abs(candidate.omega) > 1e-6) {
           throw std::runtime_error("Recovery MPC 不允许主动旋转");
         }
-        field.checkEscapeEnvelope(observed, control, control_delay_,
+        field.checkEscapeEnvelope(observed, candidate, control_delay_,
           config_.control_period, recovery_contacts_.cells);
         const double braking = std::min({recovery_acceleration_ / std::sqrt(2.0),
           config_.ax_max, -config_.ax_min, config_.ay_max, -config_.ay_min});
@@ -768,8 +842,8 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
         // 对所有可能的执行延迟，验证指令保持后再等待停车生效的制动轨迹。
         const double extent = field.vertexExtent();
         const double travel = control_delay_ * (std::hypot(observed.vx, observed.vy) +
-          std::hypot(control.vx, control.vy) + extent *
-          (std::abs(observed.omega) + std::abs(control.omega)));
+          std::hypot(candidate.vx, candidate.vy) + extent *
+          (std::abs(observed.omega) + std::abs(candidate.omega)));
         const double samples = std::ceil(travel / std::min(0.025, snapshot.geometry().resolution * 0.5));
         if (!std::isfinite(samples) || samples > 10000) {
           throw std::runtime_error("Recovery 输出制动分支超出预算");
@@ -778,31 +852,31 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
         for (int i = 0; i <= steps; ++i) {
           const double delay = control_delay_ * i / steps;
           State held = observed;
-          held.x += observed.vx * delay + control.vx * (control_delay_ + config_.control_period - delay);
-          held.y += observed.vy * delay + control.vy * (control_delay_ + config_.control_period - delay);
-          held.yaw += observed.omega * delay + control.omega * (control_delay_ + config_.control_period - delay);
-          held.vx = control.vx;
-          held.vy = control.vy;
-          held.omega = control.omega;
+          held.x += observed.vx * delay + candidate.vx * (control_delay_ + config_.control_period - delay);
+          held.y += observed.vy * delay + candidate.vy * (control_delay_ + config_.control_period - delay);
+          held.yaw += observed.omega * delay + candidate.omega * (control_delay_ + config_.control_period - delay);
+          held.vx = candidate.vx;
+          held.vy = candidate.vy;
+          held.omega = candidate.omega;
           field.checkBrakingMotion(held, control_delay_ + config_.control_period,
             braking, alpha, recovery_contacts_.cells);
         }
       } else {
-        field.checkEnvelope(observed, control, control_delay_, config_.control_period,
+        field.checkEnvelope(observed, candidate, control_delay_, config_.control_period,
           "指令保持期间的轮廓安全检查");
-        field.checkDynamicEnvelope(observed, control, control_delay_, config_.control_period,
+        field.checkDynamicEnvelope(observed, candidate, control_delay_, config_.control_period,
           "指令保持期间的动态时空安全检查");
         if (normal_braking_check_enabled_) {
           const double braking = std::min({normal_braking_deceleration_,
             config_.ax_max, -config_.ax_min, config_.ay_max, -config_.ay_min});
           const double alpha = std::min(config_.alpha_max, -config_.alpha_min);
           State held = observed;
-          held.x += observed.vx * control_delay_ + control.vx * config_.control_period;
-          held.y += observed.vy * control_delay_ + control.vy * config_.control_period;
-          held.yaw += observed.omega * control_delay_ + control.omega * config_.control_period;
-          held.vx = control.vx;
-          held.vy = control.vy;
-          held.omega = control.omega;
+          held.x += observed.vx * control_delay_ + candidate.vx * config_.control_period;
+          held.y += observed.vy * control_delay_ + candidate.vy * config_.control_period;
+          held.yaw += observed.omega * control_delay_ + candidate.omega * config_.control_period;
+          held.vx = candidate.vx;
+          held.vy = candidate.vy;
+          held.omega = candidate.omega;
           field.checkNormalBrakingMotion(
             held, control_delay_ + config_.control_period, braking, alpha,
             control_delay_ + config_.control_period, "正常行驶分支制动包络检查");
@@ -813,9 +887,82 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
         throw PredictedCollision(error.what());
       }
       throw ControllerInfeasible(error.what());
-    
+
     } catch (const std::runtime_error & error) {
       throw ControllerInfeasible(error.what());
+    }
+  };
+
+  recoveryStage("solver");
+  const auto solve_and_check = [&](const std::vector<ReferencePoint> & ref,
+    const std::string & prediction_stage) {
+    Control candidate;
+    std::vector<State> candidate_prediction;
+    if (!solver_->solve(current, ref, candidate, &candidate_prediction, sample_cost, &observed,
+      sample_envelope, command_model, sample_motion))
+    {
+      throw ControllerInfeasible("局部控制求解失败：" + solver_->lastStatusMessage() +
+        "（状态码=" + std::to_string(solver_->lastStatus()) + "）");
+    }
+    // QP 已输出最终全局速度；不再在求解后做相位旋转、限幅或死区截断。
+    // observed 与 (observed -> current) 已在延迟安全阶段完成检查；
+    // prediction[0] 即 current，prediction[1] 即 next，从索引 1 起覆盖全部预测段（含 current -> next）。
+    recoveryStage("prediction_safety");
+    {
+      RecoveryTimer prediction_timer(RecoveryMetric::PREDICTED_PATH);
+      checkPrediction(candidate_prediction, prediction_stage, field, 1, control_delay_, config_.dt);
+    }
+    apply_final_safety(candidate);
+    control = candidate;
+    prediction = std::move(candidate_prediction);
+  };
+
+  if (preemptive_braking_) {
+    try {
+      solve_and_check(reference, "预安全制动预测检查");
+      yielding_ = true;
+    } catch (const std::exception & error) {
+      preemptive_braking_ = false;
+      yielding_ = false;
+      throw ControllerInfeasible(std::string("预安全制动硬校验失败：") + error.what());
+    }
+  } else {
+    std::exception_ptr normal_failure;
+    std::string normal_failure_reason;
+    try {
+      solve_and_check(reference, "预测轨迹检查");
+    } catch (const PredictedCollision & error) {
+      normal_failure = std::current_exception();
+      normal_failure_reason = error.what();
+    } catch (const ControllerInfeasible & error) {
+      normal_failure = std::current_exception();
+      normal_failure_reason = error.what();
+    }
+    if (normal_failure) {
+      if (!recovery_mode_) {
+        // 正常轨迹不可行时先尝试经同一套硬安全校验的安全制动降级，避免直接丢路径停车。
+        RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 500,
+          "[DiagMPC] 正常轨迹失败，尝试制动求解：%s", normal_failure_reason.c_str());
+        try {
+          const auto braking_reference = makeBrakingReference(observed, current);
+          solve_and_check(braking_reference, "安全制动预测检查");
+          yielding_ = true;
+          RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 1000,
+            "正常控制轨迹不可行，已切换安全制动降级（yielding）");
+        } catch (const std::exception & brake_error) {
+          RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 500,
+            "[DiagMPC] 制动求解失败：正常原因=%s；制动原因=%s",
+            normal_failure_reason.c_str(), brake_error.what());
+          std::rethrow_exception(normal_failure);
+        } catch (...) {
+          RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 500,
+            "[DiagMPC] 制动求解失败：正常原因=%s；制动原因=unknown",
+            normal_failure_reason.c_str());
+          std::rethrow_exception(normal_failure);
+        }
+      } else {
+        std::rethrow_exception(normal_failure);
+      }
     }
   }
   // 本周期只使用冻结快照完成碰撞检查；正常换图留给下一周期，不撤销成功求解。
@@ -825,6 +972,8 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   {
     throw std::runtime_error("求解期间地图或传感器状态已失效，拒绝输出速度");
   }
+  pending_control_ = control;
+  has_pending_control_ = true;
   geometry_msgs::msg::TwistStamped command;
   command.header.stamp = node->now();
   command.header.frame_id = costmap_->getBaseFrameID();
@@ -857,9 +1006,12 @@ geometry_msgs::msg::TwistStamped MincoMpcController::computeVelocityCommands(
   }
 
   // 预测与碰撞复检同属局部地图坐标系。只在规划也使用该坐标系时交给切轨。
-  if (!recovery_mode_ && plan_frame_ == pose.header.frame_id) {
-    last_sample_ros_ns_ = ros_now_ns;
-    prediction_ = std::move(prediction);
+  pending_prediction_valid_ = !recovery_mode_ && plan_frame_ == pose.header.frame_id;
+  if (pending_prediction_valid_) {
+    pending_sample_ros_ns_ = ros_now_ns;
+    pending_prediction_ = std::move(prediction);
+  } else {
+    pending_prediction_.clear();
   }
   return command;  // Only PathExecutor publishes the command.
 }
